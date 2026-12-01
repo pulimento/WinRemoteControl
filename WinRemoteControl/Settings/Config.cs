@@ -1,4 +1,4 @@
-﻿using FluentResults;
+using FluentResults;
 using MQTTnet.Client.Options;
 using MQTTnet.Extensions.ManagedClient;
 using System.Reflection;
@@ -244,6 +244,11 @@ public class Config
     {
         public string? Topic { get; set; }
         public string? Action { get; set; }
+
+        private string? payloadHex;
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        [YamlDotNet.Serialization.YamlMember(DefaultValuesHandling = YamlDotNet.Serialization.DefaultValuesHandling.OmitNull)]
+        public string? PayloadHex { get => payloadHex; set => payloadHex = value?.ToUpperInvariant(); }
     }
 
     private sealed class ActionMappingComparer : IEqualityComparer<ActionMapping>
@@ -251,9 +256,9 @@ public class Config
         public static readonly ActionMappingComparer Instance = new();
 
         public bool Equals(ActionMapping? left, ActionMapping? right) =>
-            left?.Topic == right?.Topic && left?.Action == right?.Action;
+            left?.Topic == right?.Topic && left?.Action == right?.Action && left?.PayloadHex == right?.PayloadHex;
 
         public int GetHashCode(ActionMapping mapping) =>
-            HashCode.Combine(mapping.Topic, mapping.Action);
+            HashCode.Combine(mapping.Topic, mapping.Action, mapping.PayloadHex);
     }
 }

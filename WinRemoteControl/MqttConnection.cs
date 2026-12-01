@@ -81,15 +81,16 @@ public sealed class MqttConnection : IAsyncDisposable
             next.UseDisconnectedHandler(_ => { Report(generation, "Disconnected — retrying"); });
             next.UseApplicationMessageReceivedHandler(message =>
             {
-                if (!Current(generation)) return;
+                long inspection = pipeline.InspectionEpoch;
+                if ((inspection & 1) != 0 || !Current(generation)) return;
                 var payload = message.ApplicationMessage.Payload;
-                var bounded = payload is { Length: > 4096 } ? new byte[4097] : payload?.ToArray();
+                var bounded = payload is { Length: > MqttPayload.MaxTriggerBytes } ? new byte[MqttPayload.MaxTriggerBytes + 1] : payload?.ToArray();
                 string topic = message.ApplicationMessage.Topic;
                 bool retained = message.ApplicationMessage.Retain;
                 var receivedAt = DateTimeOffset.UtcNow;
-                dispatch(() => { if (Current(generation) && desired && !suspended) pipeline.Process(topic, bounded, retained, receivedAt: receivedAt); });
+                dispatch(() => { if (Current(generation) && desired && !suspended && inspection == pipeline.InspectionEpoch) pipeline.Process(topic, bounded, retained, receivedAt: receivedAt); });
             });
-            await next.SubscribeAsync(settings.ActionMappings.Select(m => new MqttTopicFilter { Topic = m.Topic }).ToList());
+            await next.SubscribeAsync(settings.ActionMappings.Select(m => m.Topic).Distinct(StringComparer.Ordinal).Select(topic => new MqttTopicFilter { Topic = topic }).ToList());
             Report(generation, "Connecting…");
             await next.StartAsync(new ManagedMqttClientOptionsBuilder()
                 .WithAutoReconnectDelay(TimeSpan.FromSeconds(Math.Max(1, settings.AutoReconnectDelayInSeconds)))

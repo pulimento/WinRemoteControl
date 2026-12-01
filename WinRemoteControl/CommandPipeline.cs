@@ -20,6 +20,26 @@ public sealed class CommandPipeline
     public IReadOnlyList<CommandRecord> History => history.AsReadOnly();
     private List<CommandRecord> history = [];
     public event Action? HistoryChanged;
+    public event Action? InspectionChanged;
+    private long inspectionEpoch;
+    private int inspectors;
+    internal long InspectionEpoch => Interlocked.Read(ref inspectionEpoch);
+    public bool IsInspecting => (InspectionEpoch & 1) != 0;
+
+    // Inspection begins and ends on the UI thread, alongside command execution.
+    internal void BeginInspection()
+    {
+        if (inspectors++ != 0) return;
+        Interlocked.Increment(ref inspectionEpoch);
+        InspectionChanged?.Invoke();
+    }
+
+    internal void EndInspection()
+    {
+        if (--inspectors != 0) return;
+        Interlocked.Increment(ref inspectionEpoch);
+        InspectionChanged?.Invoke();
+    }
     public string? PersistenceError { get; private set; }
 
     public CommandPipeline(SettingsStore settings, string? directory = null, Func<DateTimeOffset>? now = null,
@@ -44,11 +64,14 @@ public sealed class CommandPipeline
         var instant = now();
         foreach (var key in seen.Where(p => instant - p.Value >= TimeSpan.FromMinutes(10)).Select(p => p.Key).ToArray()) seen.Remove(key);
         string source = testAction == null ? "MQTT" : "Test";
-        string? id = testAction ?? settings.Current.Connection.ActionMappings.FirstOrDefault(m => m.Topic == topic)?.Action;
-        string? failure = retained ? "Retained MQTT commands are ignored." : !settings.Current.Enabled ? "Remote control is disabled." : null;
+        var candidates = settings.Current.Connection.ActionMappings.Where(m => m.Topic == topic);
+        string? hex = payload?.Length > MqttPayload.MaxTriggerBytes ? null : Convert.ToHexString(payload ?? []);
+        string? id = testAction ?? (hex == null ? null : candidates.FirstOrDefault(m => m.PayloadHex == hex)?.Action)
+            ?? candidates.FirstOrDefault(m => m.PayloadHex == null)?.Action;
+        string? failure = IsInspecting ? "Actions are paused while inspecting MQTT." : retained ? "Retained MQTT commands are ignored." : !settings.Current.Enabled ? "Remote control is disabled." : null;
         string? commandId = null;
         var timestamp = receivedAt ?? instant;
-        if (payload?.Length > 4096) failure ??= "Command payload exceeds 4096 bytes.";
+        if (payload?.Length > MqttPayload.MaxTriggerBytes) failure ??= "Command payload exceeds 4096 bytes.";
         else if (payload is { Length: > 0 })
         {
             try

@@ -4,13 +4,14 @@ A Windows tray application that turns MQTT topics into keyboard, media, and syst
 
 ## Settings
 
-The main window has one **Settings** button. Its six tabs are:
+The main window has one **Settings** button. Its seven tabs are:
 
 - **General**: MQTT connection, independent launch-at-sign-in, connect-at-startup, and start-minimized options.
-- **Mappings**: add, edit, and delete exact MQTT topics and select their actions.
+- **Mappings**: bind exact MQTT topics to actions, optionally match exact payload bytes, or capture a trigger with Fast Add.
 - **Actions**: create named keyboard shortcuts and test built-in or saved custom actions.
 - **Mapping Profiles**: save snapshots, import/export Windows YAML profiles, and preview replacements before applying them.
 - **History**: the latest 100 commands, retained across restarts, with time, action, source, trigger, foreground target, dispatch result, and failure reason.
+- **MQTT Debug**: inspect live broker traffic, filter by topic or payload, and create mappings from captured messages.
 - **About**: version, repository link, and update checking.
 
 Mapping, action, and General edits survive tab switches. **Save** commits them together; **Revert** restores saved values. Closing with edits asks before discarding. Changing saved connection settings or mappings reconnects an already-started listener. Connect uses saved settings.
@@ -22,7 +23,7 @@ Mapping, action, and General edits survive tab switches. **Save** commits them t
 1. Open Settings → General; enter the broker, port, unique client ID, and optional credentials.
 2. Review Mappings and click Save.
 3. Click Connect in General or Start in the main window.
-4. Publish to a mapped topic. Ordinary message payloads do not select the action.
+4. Publish to a mapped topic. An exact payload match takes precedence over an any-payload mapping for that topic.
 
 The six default mappings match the Mac app's topics, using Windows actions. As on Mac, Press 1, Press 2, Press 3, and GChat are four editable custom actions included in the Default profile:
 
@@ -41,13 +42,23 @@ Other built-in actions remain available: Teams mute, volume up/down, next/previo
 
 Action tests wait three seconds so you can focus the test field or another application. Tests respect Enabled and appear in History. Dispatched means Windows accepted input, not that the target application reached a confirmed state.
 
+## Capture an MQTT trigger
+
+1. Save your broker settings, then open **Mappings → Fast Add** or **MQTT Debug**.
+2. Trigger the device and select its message. **Hide $SYS** is on by default. Filter by topic or payload, or use **Clear** to empty the rolling 500-message buffer.
+3. Choose **Use as trigger**, pick an action, and click **Add mapping**. Click **Save** in Settings to activate it.
+
+Both views pause actions while open and use a temporary client to subscribe to `#` and `$SYS/#`. Connection and subscription results appear above the live list. Exiting inspection resumes the previous behavior and discards queued actions from before or during inspection. Large payloads show a preview and cannot become exact triggers above 4096 bytes.
+
+Use **Edit payload** on a mapping to select any payload, exact UTF-8 text, or exact hexadecimal bytes. An empty value in an exact mode matches zero bytes. Exact matches compare bytes, so whitespace, case, and changing JSON values matter. Retained traffic appears in the inspector. Only fresh publishes can dispatch actions.
+
 ## Profiles
 
 A profile snapshots every saved mapping and custom action, including unmapped actions. Save or revert edits before creating or applying a profile. **Default** is protected from deletion and overwriting.
 
 **Preview & Apply** shows added, removed, and changed mappings/actions. Applying explicitly replaces the complete active mapping/action set; connection details, startup options, Enabled, and saved profiles remain unchanged.
 
-YAML uses `schemaVersion: 1` and `platform: Windows`. Profiles exclude host, credentials, and client ID. Mac profiles are not supported, and no keyboard-code translation is attempted. Imported profiles are saved as independent snapshots and are not automatically activated. Unsupported versions, unknown fields, duplicate keys/topics, missing actions, and unsupported keys are rejected.
+YAML uses `schemaVersion: 1` and `platform: Windows`. Profiles exclude host, credentials, and client ID. A mapping may include `payloadHex` with its exact bytes. An omitted field matches any payload, and an empty string matches zero bytes. Mac profiles are not supported, and no keyboard-code translation is attempted. Imported profiles are saved as independent snapshots and are not automatically activated. Unsupported versions, unknown fields, duplicate keys or topic/payload combinations, missing actions, and unsupported keys are rejected.
 
 ## Configuration and migration
 

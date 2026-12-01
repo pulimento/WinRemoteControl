@@ -39,6 +39,7 @@ public partial class MainForm : Form
         store.Changed += () => { enabled.Checked = store.Current.Enabled; RefreshStatus(); };
         connection.StatusChanged += RefreshStatus;
         pipeline.HistoryChanged += RefreshStatus;
+        pipeline.InspectionChanged += RefreshStatus;
         textBoxLog.ReadOnly = true;
         Load += async (_, _) =>
         {
@@ -51,7 +52,7 @@ public partial class MainForm : Form
     }
     private void RefreshStatus()
     {
-        textBoxLog.Text = $"MQTT: {connection.Status}\r\nRemote control: {(store.Current.Enabled ? "Enabled" : "Disabled")}\r\n\r\n" +
+        textBoxLog.Text = $"MQTT: {connection.Status}\r\nRemote control: {(pipeline.IsInspecting ? "Paused for MQTT inspection" : store.Current.Enabled ? "Enabled" : "Disabled")}\r\n\r\n" +
             "Open Settings to manage mappings, actions, profiles, and command history." +
             (pipeline.PersistenceError == null ? "" : "\r\n" + pipeline.PersistenceError);
     }

@@ -39,7 +39,7 @@ public sealed class UnifiedSettingsForm : Form
         footer.Controls.Add(Button("Save", Save)); footer.Controls.Add(Button("Revert", Reload)); footer.Controls.Add(notice);
         Controls.Add(tabs); Controls.Add(footer);
         notice.MaximumSize = new Size(700, 0);
-        BuildGeneral(); BuildMappings(); BuildActions(); BuildProfiles(); BuildHistory(); BuildAbout();
+        BuildGeneral(); BuildMappings(); BuildActions(); BuildProfiles(); BuildHistory(); BuildMqttDebug(); BuildAbout();
         Reload();
         pipeline.HistoryChanged += RefreshHistory;
         connection.StatusChanged += RefreshStatus;
@@ -59,9 +59,10 @@ public sealed class UnifiedSettingsForm : Form
             if (Dirty() && MessageBox.Show(this, "Discard unsaved settings, mapping, and action edits?", "Unsaved edits",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) e.Cancel = true;
         };
+        pipeline.InspectionChanged += CancelPendingTest;
         FormClosed += (_, _) =>
         {
-            pipeline.HistoryChanged -= RefreshHistory; connection.StatusChanged -= RefreshStatus; testTimer.Dispose();
+            pipeline.InspectionChanged -= CancelPendingTest; pipeline.HistoryChanged -= RefreshHistory; connection.StatusChanged -= RefreshStatus; testTimer.Dispose();
         };
     }
 
@@ -113,8 +114,18 @@ public sealed class UnifiedSettingsForm : Form
         var page = Page("Mappings");
         Column(mappings, nameof(Config.ActionMapping.Topic), "MQTT topic");
         mappings.Columns.Add(new DataGridViewComboBoxColumn { DataPropertyName = nameof(Config.ActionMapping.Action), HeaderText = "Action", DisplayMember = "Name", ValueMember = "Id" });
+        mappings.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Payload", ReadOnly = true });
+        mappings.CellFormatting += (_, e) =>
+        {
+            if (e.ColumnIndex != 2 || mappings.Rows[e.RowIndex].DataBoundItem is not Config.ActionMapping mapping) return;
+            e.Value = MqttPayload.Describe(mapping.PayloadHex);
+            e.FormattingApplied = true;
+        };
+        var bar = Bar();
+        bar.Controls.Add(Button("Fast Add", OpenFastAdd));
+        bar.Controls.Add(Button("Edit payload", EditPayload));
         mappings.DataError += (_, e) => { e.ThrowException = false; notice.Text = "Choose an existing action for each mapping."; };
-        page.Controls.Add(mappings);
+        page.Controls.Add(mappings); page.Controls.Add(bar);
         page.Controls.Add(new Label { Dock = DockStyle.Top, AutoSize = true, Text = "Add in the blank row; select a row and press Delete to remove. Save commits edits; Revert discards them." });
     }
     private void BuildActions()
@@ -157,6 +168,143 @@ public sealed class UnifiedSettingsForm : Form
         history.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
         page.Controls.Add(history); historyNotice.Dock = DockStyle.Top; page.Controls.Add(historyNotice);
     }
+    private void CancelPendingTest()
+    {
+        if (!pipeline.IsInspecting || pendingTest == null) return;
+        testTimer.Stop();
+        pendingTest = null;
+        notice.Text = "Pending action test canceled for MQTT inspection.";
+    }
+
+    private void BuildMqttDebug()
+    {
+        var page = Page("MQTT Debug");
+        var inspector = new MqttInspectorView(store, pipeline, row => Guard(() => AddCapturedTrigger(row)));
+        page.Controls.Add(inspector);
+        tabs.SelectedIndexChanged += (_, _) =>
+        {
+            if (tabs.SelectedTab == page) inspector.Start();
+            else inspector.Stop();
+        };
+        FormClosed += (_, _) => inspector.Stop();
+    }
+
+    private void OpenFastAdd()
+    {
+        CaptureEdits();
+        using var dialog = new Form
+        {
+            Text = "Fast Add MQTT trigger", Size = new Size(860, 500),
+            StartPosition = FormStartPosition.CenterParent, MinimizeBox = false
+        };
+        var inspector = new MqttInspectorView(store, pipeline, row =>
+        {
+            Guard(() => { if (AddCapturedTrigger(row, dialog)) dialog.DialogResult = DialogResult.OK; });
+        });
+        dialog.Controls.Add(inspector);
+        dialog.Shown += (_, _) => inspector.Start();
+        dialog.FormClosed += (_, _) => inspector.Stop();
+        dialog.ShowDialog(this);
+    }
+
+    private bool AddCapturedTrigger(CapturedMqttMessage row, Form? owner = null)
+    {
+        owner ??= this;
+        CaptureEdits();
+        string hex = Convert.ToHexString(row.Payload);
+        if (draft.Connection.ActionMappings.Any(m => m.Topic == row.Topic && m.PayloadHex == hex))
+        {
+            MessageBox.Show(owner, "A mapping already matches this exact topic and payload.", "Duplicate trigger");
+            return false;
+        }
+        using var dialog = new Form
+        {
+            Text = "Assign captured MQTT trigger", Size = new Size(560, 355),
+            StartPosition = FormStartPosition.CenterParent, MinimizeBox = false
+        };
+        var choice = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList, DisplayMember = "Name", Dock = DockStyle.Top,
+            DataSource = ActionCatalog.BuiltIns.Select(p => new ActionOption(p.Key, p.Value))
+                .Concat(draft.Actions.Select(a => new ActionOption(a.Id, a.Name))).ToList()
+        };
+        var details = new TextBox
+        {
+            Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+            Text = row.Topic + "\r\n\r\n" + row.PayloadDisplay
+        };
+        var warning = new Label
+        {
+            Dock = DockStyle.Top, AutoSize = true, MaximumSize = new Size(510, 0), ForeColor = Color.Firebrick,
+            Text = (row.Retained ? "Retained messages are captured for inspection. Only a fresh publish can trigger an action. " : "") +
+                (MqttPayload.IsCommandEnvelope(row.Payload) ? "This command envelope contains metadata that can change on each press. The exact payload will only match identical bytes." : "")
+        };
+        var bar = Bar();
+        var add = new Button { Text = "Add mapping", AutoSize = true, DialogResult = DialogResult.OK };
+        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
+        bar.Controls.AddRange([add, cancel]);
+        dialog.CancelButton = cancel;
+        dialog.Controls.AddRange([details, choice, new Label { Text = "Action", AutoSize = true, Dock = DockStyle.Top }, warning, bar]);
+        if (dialog.ShowDialog(owner) != DialogResult.OK || choice.SelectedItem is not ActionOption action) return false;
+        ((BindingList<Config.ActionMapping>)mappings.DataSource!).Add(new() { Topic = row.Topic, PayloadHex = hex, Action = action.Id });
+        notice.Text = "Trigger added. Click Save to activate the mapping.";
+        return true;
+    }
+
+    private void EditPayload()
+    {
+        CaptureEdits();
+        if (mappings.CurrentRow?.DataBoundItem is not Config.ActionMapping mapping)
+            throw new InvalidOperationException("Select a mapping to edit its payload.");
+        using var dialog = new Form
+        {
+            Text = "Edit payload match", Size = new Size(530, 330),
+            StartPosition = FormStartPosition.CenterParent, MinimizeBox = false
+        };
+        var mode = new ComboBox { Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList };
+        mode.Items.AddRange(["Any payload", "Exact UTF-8 text", "Exact hexadecimal bytes"]);
+        var input = new TextBox { Dock = DockStyle.Fill, Multiline = true, ScrollBars = ScrollBars.Vertical };
+        mode.SelectedIndexChanged += (_, _) =>
+        {
+            input.Enabled = mode.SelectedIndex != 0;
+            input.Clear();
+        };
+        mode.SelectedIndex = mapping.PayloadHex == null ? 0 : 2;
+        input.Text = mapping.PayloadHex ?? "";
+        var bar = Bar();
+        var apply = new Button { Text = "Apply", AutoSize = true };
+        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
+        apply.Click += (_, _) =>
+        {
+            string? hex = mode.SelectedIndex switch
+            {
+                1 => Convert.ToHexString(Encoding.UTF8.GetBytes(input.Text)),
+                2 => string.Concat(input.Text.Where(c => !char.IsWhiteSpace(c))).ToUpperInvariant(),
+                _ => null
+            };
+            if (hex != null && !MqttPayload.IsValidHex(hex))
+            {
+                MessageBox.Show(dialog, "Enter valid bytes up to 4096 bytes. Hexadecimal requires two digits per byte.");
+                return;
+            }
+            if (draft.Connection.ActionMappings.Any(m => m != mapping && m.Topic == mapping.Topic && m.PayloadHex == hex))
+            {
+                MessageBox.Show(dialog, "A mapping already uses this topic and payload match.");
+                return;
+            }
+            mapping.PayloadHex = hex;
+            dialog.DialogResult = DialogResult.OK;
+        };
+        bar.Controls.AddRange([apply, cancel]);
+        dialog.CancelButton = cancel;
+        dialog.Controls.AddRange([input, mode, new Label
+        {
+            Text = "Leave the input empty in an exact mode to match a zero-byte payload.",
+            Dock = DockStyle.Top, AutoSize = true
+        }, bar]);
+        if (dialog.ShowDialog(this) == DialogResult.OK) mappings.Invalidate();
+    }
+
     private void BuildAbout()
     {
         var page = Page("About");

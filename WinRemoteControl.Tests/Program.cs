@@ -169,7 +169,7 @@ internal static class Program
         form.Location = new Point(-20000, -20000); form.StartPosition = FormStartPosition.Manual; form.ShowInTaskbar = false;
         form.Show(); Application.DoEvents();
         var tabs = form.Controls.OfType<TabControl>().Single();
-        Check(tabs.TabCount == 6, "six settings tabs including About");
+        Check(tabs.TabCount == 7, "seven settings tabs including MQTT Debug");
         Check(form.Text == AppBranding.DisplayName + " Settings", "settings build branding");
         using (var appIcon = AppBranding.CreateIcon()) Check(appIcon.Width > 0, "build icon resource loads");
 #if DEBUG
@@ -218,7 +218,13 @@ internal static class Program
     {
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
         reservation.Start(); int port = ((IPEndPoint)reservation.LocalEndpoint).Port; reservation.Stop();
-        var options = new MqttServerOptionsBuilder().WithDefaultEndpointPort(port).Build();
+        int rejectSystemFilter = 0;
+        var options = new MqttServerOptionsBuilder().WithDefaultEndpointPort(port)
+            .WithSubscriptionInterceptor(context =>
+            {
+                if (context.TopicFilter.Topic == "$SYS/#" && Volatile.Read(ref rejectSystemFilter) != 0)
+                    context.AcceptSubscription = false;
+            }).Build();
         options.DefaultEndpointOptions.BoundInterNetworkAddress = IPAddress.Loopback;
         options.DefaultEndpointOptions.BoundInterNetworkV6Address = IPAddress.IPv6Loopback;
         using var broker = new MqttFactory().CreateMqttServer();
@@ -229,8 +235,8 @@ internal static class Program
         var settings = SettingsStore.Clone(store.Current);
         settings.Connection.TCPServerIP = "127.0.0.1"; settings.Connection.TCPServerPort = port;
         settings.Connection.AutoReconnectDelayInSeconds = 1; store.Save(settings);
-        var queue = new ConcurrentQueue<Action>(); int dispatched = 0;
-        var pipeline = new CommandPipeline(store, Path.Combine(root, "mqtt"), execute: (_, _) => dispatched++, target: () => "test-app");
+        var queue = new ConcurrentQueue<Action>(); int dispatched = 0; string? lastAction = null;
+        var pipeline = new CommandPipeline(store, Path.Combine(root, "mqtt"), execute: (id, _) => { lastAction = id; dispatched++; }, target: () => "test-app");
         var connection = new MqttConnection(store, pipeline, queue.Enqueue);
         void Drain() { while (queue.TryDequeue(out var action)) action(); }
         void Until(Func<bool> done, string description, bool drain = true)
@@ -245,6 +251,15 @@ internal static class Program
             .Invoke(connection, [connection, new PowerModeChangedEventArgs(mode)]);
         try
         {
+            var exact = new Config.ActionMapping { Topic = "control/press_1", Action = "press_enter", PayloadHex = "ff00" };
+            var empty = new Config.ActionMapping { Topic = "control/press_1", Action = "start_dictation", PayloadHex = "" };
+            var sample = MappingProfile.Default;
+            sample.Mappings.AddRange([exact, empty]);
+            var imported = MappingProfile.Import(MappingProfile.Export(sample));
+            Check(imported.Mappings[^2].PayloadHex == "FF00" && imported.Mappings[^1].PayloadHex == "" &&
+                  imported.Mappings[0].PayloadHex == null, "profile preserves binary, empty, and wildcard payloads");
+            Check(MappingProfile.Preview(sample, store.Current).Count == 2, "profile preview distinguishes rules on one topic");
+            settings.Connection.ActionMappings.AddRange([exact, empty]); store.Save(settings);
             Publish("control/press_enter", "old retained", true);
             connection.StartAsync().GetAwaiter().GetResult();
             Until(() => subscriptions >= 6, "MQTT subscribes to mappings");
@@ -278,6 +293,85 @@ internal static class Program
             Check(connection.Status == "Stopped" && subscriptions == before, "wake respects Stop during sleep");
             Task.WhenAll(connection.StartAsync(), connection.StopAsync(), connection.StartAsync(), connection.StopAsync()).GetAwaiter().GetResult();
             Drain(); Check(connection.Status == "Stopped", "rapid start/stop leaves final requested state");
+
+            settings.Enabled = true; store.Save(settings);
+            pipeline.Process("control/press_1", [0xff, 0x00], false);
+            Check(lastAction == "press_enter", "binary payload rule overrides topic-only fallback");
+            pipeline.Process("control/press_1", null, false);
+            Check(lastAction == "start_dictation", "zero-byte payload has its own exact rule");
+            pipeline.Process("control/press_1", [0xff], false);
+            Check(lastAction == MappingProfile.Press1Id, "different bytes select topic-only fallback");
+
+            before = subscriptions;
+            connection.StartAsync().GetAwaiter().GetResult();
+            Until(() => subscriptions >= before + 6 && connection.Status == "Connected", "listener ready for inspection test");
+            Drain();
+            Publish("control/press_1"); Until(() => !queue.IsEmpty, "pre-inspection command queued", false);
+
+            using var form = new UnifiedSettingsForm(store, pipeline, connection);
+            form.StartPosition = FormStartPosition.Manual; form.Location = new Point(-20000, -20000); form.ShowInTaskbar = false;
+            form.Show(); Application.DoEvents();
+            var tabs = form.Controls.OfType<TabControl>().Single();
+            var inspector = tabs.TabPages.Cast<TabPage>().Single(p => p.Text == "MQTT Debug");
+            tabs.SelectedTab = inspector;
+            var view = inspector.Controls[0];
+            Check(pipeline.IsInspecting, "selecting MQTT Debug pauses dispatch");
+            int priorDispatches = dispatched;
+            Check(pipeline.Process("", null, false, "press_enter").Failure?.Contains("paused") == true, "inspection blocks action tests");
+            Until(() =>
+            {
+                Application.DoEvents();
+                return view.Controls.OfType<Label>().Any(l => l.Text.Contains("Listening to $SYS/#"));
+            }, "inspection subscribes independently to both MQTT filters", false);
+            var capture = view.Controls.OfType<DataGridView>().Single();
+            var toolbar = view.Controls.OfType<FlowLayoutPanel>().Single();
+            var filter = toolbar.Controls.OfType<TextBox>().Single();
+            var hide = toolbar.Controls.OfType<CheckBox>().Single();
+            Publish("control/press_1", "inspection sample");
+            Publish("$SYS/test", "hidden sample");
+            filter.Text = "inspection sample";
+            Until(() => { Application.DoEvents(); return capture.RowCount == 1; }, "capture filters by payload live", false);
+            filter.Text = "hidden sample";
+            Check(capture.RowCount == 0 && hide.Checked, "system traffic hidden by default");
+            hide.Checked = false;
+            Until(() => { Application.DoEvents(); return capture.RowCount == 1; }, "system messages can be revealed", false);
+            toolbar.Controls.OfType<Button>().Single(b => b.Text == "Clear").PerformClick();
+            Check(capture.RowCount == 0, "clear removes captured messages");
+            filter.Clear();
+            Publish("unmapped/after-clear", "still capturing");
+            Until(() => { Application.DoEvents(); return capture.RowCount == 1; }, "capture continues and includes unmapped topics", false);
+            capture.Rows[0].Selected = true;
+            using (var assign = new System.Windows.Forms.Timer { Interval = 50 })
+            {
+                assign.Tick += (_, _) =>
+                {
+                    if (Application.OpenForms.Cast<Form>().FirstOrDefault(f => f.Text == "Assign captured MQTT trigger") is not Form dialog) return;
+                    assign.Stop();
+                    dialog.Controls.OfType<FlowLayoutPanel>().Single().Controls.OfType<Button>()
+                        .Single(b => b.Text == "Add mapping").PerformClick();
+                };
+                assign.Start();
+                toolbar.Controls.OfType<Button>().Single(b => b.Text == "Use as trigger").PerformClick();
+            }
+            Check(!store.Current.Connection.ActionMappings.Any(m => m.Topic == "unmapped/after-clear"),
+                "capture assignment stays in the draft until Save");
+            form.GetType().GetMethod("Save", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(form, null);
+            Check(store.Current.Connection.ActionMappings.Single(m => m.Topic == "unmapped/after-clear").PayloadHex ==
+                Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes("still capturing")), "capture assignment saves exact bytes");
+
+            tabs.SelectedIndex = 0;
+            Check(!pipeline.IsInspecting, "leaving MQTT Debug resumes normal dispatch");
+            Drain(); Check(dispatched == priorDispatches, "inspection invalidates queued commands and never replays captured traffic");
+            Publish("control/press_1"); Until(() => dispatched == priorDispatches + 1, "fresh MQTT messages dispatch after inspection");
+            Volatile.Write(ref rejectSystemFilter, 1);
+            tabs.SelectedTab = inspector;
+            Until(() =>
+            {
+                Application.DoEvents();
+                return view.Controls.OfType<Label>().Any(l => l.Text.Contains("Listening to #") && l.Text.Contains("Subscription failed for $SYS/#"));
+            }, "inspector reports a rejected subscription alongside the working filter", false);
+            form.Close();
+            Check(!pipeline.IsInspecting, "closing Settings releases inspection pause");
         }
         finally
         {

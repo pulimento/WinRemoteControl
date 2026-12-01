@@ -16,13 +16,16 @@ Implementation verification (2026-09-25): Release build passed without warnings;
 
 Follow-up verification: both Debug and Release passed 94 assertions, including exact default topic order, four editable default actions, Windows GChat modifiers, recovery profiles, build-specific display/assembly names and icon resources, and the shared data path. The Debug icon now uses a deterministic pixel tint of each original Release icon frame; original Release icon files are unchanged.
 
+Loopback inspection coverage includes exact binary and empty payloads, fallback precedence, profile round-tripping, capture on unmapped topics, system-topic filtering, buffer clearing, subscription rejection, and pause/resume with queued commands.
+
 Manual validation still required on a Windows desktop:
 
-- Open Settings at 100%, 150%, and 200% scaling; check all six tabs, profile preview, long history failures, and window resizing.
+- Open Settings at 100%, 150%, and 200% scaling; check all seven tabs, profile preview, long history failures, and window resizing.
 - Test Enter, 0–9, F1–F20, modifier combinations, system mute, volume, and media keys against suitable applications.
 - Focus an editable field, use Voice typing, and verify Windows microphone/voice-typing setup. The action sends Win+H; it cannot confirm dictation state.
 - Test Ctrl+D with the intended GChat/Meet meeting focused, and Teams mute with Teams running.
 - Toggle launch at sign-in, auto-connect, and start minimized independently. Sign out/in to check actual startup behavior.
+- With a real broker, use Fast Add to capture a device press, assign an action, save, and press again after closing the inspector.
 - With a real broker, sleep and wake the PC and change network interfaces. Confirm reconnection while enabled and no reconnect after explicit Stop. Automated tests simulate notifications without sleeping the PC.
 - Close Settings with unsaved changes; cancel and confirm discard. Import/export via native file dialogs, preview/apply a saved profile, and check About update checking.
 

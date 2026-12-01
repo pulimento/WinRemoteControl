@@ -97,7 +97,15 @@ public sealed class MappingProfile
         var changes = new List<string>();
         string ActionName(string id) => WinRemoteControl.Actions.ActionCatalog.BuiltIns.GetValueOrDefault(id)
             ?? profile.Actions.FirstOrDefault(a => a.Id == id)?.Name ?? settings.Actions.FirstOrDefault(a => a.Id == id)?.Name ?? id;
-        Compare(settings.Connection.ActionMappings, profile.Mappings, m => m.Topic!, m => m.Action!, "Mapping", changes, valueLabel: ActionName);
+        var labels = settings.Connection.ActionMappings.Concat(profile.Mappings)
+            .GroupBy(TriggerKey).ToDictionary(g => g.Key, g =>
+            {
+                var mapping = g.First();
+                return mapping.Topic + " / " + MqttPayload.Describe(mapping.PayloadHex);
+            });
+        Compare(settings.Connection.ActionMappings, profile.Mappings, TriggerKey, m => m.Action!,
+            "Mapping", changes, id => labels[id], ActionName);
+        static string TriggerKey(Config.ActionMapping mapping) => JsonSerializer.Serialize(new[] { mapping.Topic, mapping.PayloadHex });
         string Shortcut(CustomAction action) => action.Name + " — " + string.Join("+", new[]
         {
             action.Control ? "Ctrl" : null, action.Alt ? "Alt" : null, action.Shift ? "Shift" : null,
@@ -235,13 +243,15 @@ public sealed class SettingsStore
                 !ids.Add(action.Id) || !Actions.ActionCatalog.Keys.Contains(action.Key))
                 throw new InvalidDataException("Custom actions need a unique ID, a name, and a supported key.");
         }
-        var topics = new HashSet<string>(StringComparer.Ordinal);
+        var triggers = new HashSet<(string, string?)>();
         foreach (var mapping in mappings)
         {
-            if (mapping == null || string.IsNullOrWhiteSpace(mapping.Topic) || mapping.Topic.IndexOfAny(['#', '+', '\0']) >= 0 ||
-                Encoding.UTF8.GetByteCount(mapping.Topic) > 65535 || !topics.Add(mapping.Topic) ||
+            if (mapping == null || string.IsNullOrEmpty(mapping.Topic) || mapping.Topic.IndexOfAny(['#', '+', '\0']) >= 0 ||
+                Encoding.UTF8.GetByteCount(mapping.Topic) > 65535 || !triggers.Add((mapping.Topic, mapping.PayloadHex)) ||
                 mapping.Action == null || !ids.Contains(mapping.Action))
-                throw new InvalidDataException("Mappings need unique, exact MQTT topics and existing actions (no wildcards).");
+                throw new InvalidDataException("Mappings need unique topic and payload combinations, exact topics without wildcards, and existing actions.");
+            if (mapping.PayloadHex is string hex && !MqttPayload.IsValidHex(hex))
+                throw new InvalidDataException("Exact payloads must be valid hexadecimal and at most 4096 bytes.");
         }
     }
 }
